@@ -20,6 +20,7 @@ public class GetCalendarFeedEndpoint(
     CalendarService calendarService,
     ISchoolCatalog schools,
     IMemoryCache cache,
+    IConfiguration configuration,
     ILogger<GetCalendarFeedEndpoint> logger)
     : Endpoint<GetCalendarFeedRequest>
 {
@@ -57,6 +58,12 @@ public class GetCalendarFeedEndpoint(
             needsRefresh = false;
         }
 
+        // Credentials invalid for too long: nothing is refreshed until the user logs in again
+        if (user.RefreshStatus?.SuspendedUtc is not null)
+        {
+            needsRefresh = false;
+        }
+
         var cacheKey = $"planning:{r.UserId}";
         var parisTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Paris");
         var planningEvents = await cache.GetOrCreateAsync(cacheKey, async entry =>
@@ -76,7 +83,12 @@ public class GetCalendarFeedEndpoint(
         var options = new FormatOptions(
             ExamAccommodations: user.ExamAccommodations && school.SupportsExamAccommodations,
             ShowWorkPlacement: user.ShowWorkPlacement && school.SupportsWorkPlacement);
-        var feed = calendarService.GenerateCalendarFeed(planningEvents, school, options);
+        // While the credentials are invalid, the calendar itself tells the user (see FeedAlertEvent)
+        var alert = RefreshPolicy.ShouldWarnInFeed(user.RefreshStatus, DateTime.UtcNow)
+            ? new FeedAlert(user.Id, user.LastUpdate, RefreshFailureNotifier.ResolveAppUrl(configuration))
+            : null;
+
+        var feed = calendarService.GenerateCalendarFeed(planningEvents, school, options, alert);
 
         var contentDisposition = new ContentDispositionHeaderValue("attachment");
         contentDisposition.SetHttpFileName($"Planning {school.Name}.ics");

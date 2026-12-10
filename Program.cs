@@ -16,8 +16,11 @@ var bld = WebApplication.CreateBuilder();
 
 bld.Configuration.AddJsonFile("schools.json", optional: false, reloadOnChange: false);
 
+// Refuse to start with missing or unsafe secrets (for example when run without Doppler) instead of running broken
+StartupSecretsCheck.EnsureValid(bld.Configuration, bld.Environment.IsProduction());
+
 var jwtSection = bld.Configuration.GetSection("Jwt");
-var signingKey = jwtSection.GetValue<string>("SigningKey") ?? throw new InvalidOperationException("Jwt:SigningKey manquant");
+var signingKey = jwtSection.GetValue<string>("SigningKey")!;
 
 bld.Services.AddTransient<HttpClientHandler>();
 bld.Services.AddDbContext<ApplicationDbContext>(options =>
@@ -36,7 +39,8 @@ bld.Services.AddMemoryCache();
 bld.Services.AddMailKitSimplifiedEmailSender(bld.Configuration);
 bld.Services.AddSingleton<IMjmlRenderer, MjmlRenderer>();
 bld.Services.AddScoped<IEmailSenderService, SmtpSenderService>();
-bld.Services.AddScoped<IMailTemplateService, RazorMjmlTemplateService>();
+// The Razor engine is expensive to build and thread-safe: one instance for the whole application
+bld.Services.AddSingleton<IMailTemplateService, RazorMjmlTemplateService>();
 
 var keyVaultUrl = bld.Configuration.GetSection("KeyVault").GetValue<string>("KeyVaultUrl");
 if (!string.IsNullOrWhiteSpace(keyVaultUrl))
@@ -77,6 +81,9 @@ bld.Services.AddCors(options =>
 });
 
 var app = bld.Build();
+
+foreach (var problem in MailConfigurationCheck.Validate(app.Configuration))
+    app.Logger.LogWarning("Mail configuration: {Problem}", problem);
 
 app.UseCors(app.Environment.IsDevelopment() ? "AllowAllDev" : "AllowSpecificProd");
 

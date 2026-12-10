@@ -21,11 +21,14 @@ services:
       Jwt__ExpireHours: '3'
       EmailSender__SmtpHost: ${SMTP_HOST}
       EmailSender__SmtpPort: ${SMTP_PORT}
-      EmailSender__SecureSocketOptions: ${SMTP_SECURE_SOCKET_OPTIONS}
+      # The option is called SocketOptions: "SecureSocketOptions" is silently ignored by MailKitSimplified
+      EmailSender__SocketOptions: ${SMTP_SECURE_SOCKET_OPTIONS}
       EmailSender__SmtpCredential__UserName: ${SMTP_USERNAME}
       EmailSender__SmtpCredential__Password: ${SMTP_PASSWORD}
       EmailSender__Sender__Name: ${SMTP_SENDER_NAME}
       EmailSender__Sender__Email: ${SMTP_SENDER_EMAIL}
+      # Set to "console" to log the SMTP conversation (secrets are masked); empty disables it
+      EmailSender__ProtocolLog: ${SMTP_PROTOCOL_LOG:-}
     volumes:
       - aurioncal-dataprotection-keys:/home/app/.aspnet/DataProtection-Keys
     networks:

@@ -41,6 +41,11 @@ public sealed class MauriaClient(HttpClient client, IConfiguration configuration
         };
 
         var response = await client.PostAsJsonAsync(GetRoute(MauriaRoutes.AurionPlanning), request, c);
+
+        // A server error is not an answer about the credentials: report it as a technical failure
+        if ((int)response.StatusCode >= 500)
+            throw new HttpRequestException($"Mauria answered {(int)response.StatusCode} {response.ReasonPhrase}");
+
         var jsonContent = await response.Content.ReadAsStringAsync(c);
 
         return JsonSerializer.Deserialize<GetPlanningResponse>(jsonContent, PlanningJsonOptions)!;

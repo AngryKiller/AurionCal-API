@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using AurionCal.Api.Contexts;
+using AurionCal.Api.Enums;
 using AurionCal.Api.Services.Interfaces;
 using Ical.Net.CalendarComponents;
 using Microsoft.EntityFrameworkCore;
@@ -41,104 +42,37 @@ public class CalendarService
         try
         {
             using var scope = _scopeFactory.CreateScope();
-            var scopedDb = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-            var scopedUser = await scopedDb.Users
+            var user = await db.Users
                 .Include(u => u.RefreshStatus)
                 .FirstOrDefaultAsync(u => u.Id == userId, c);
-            if (scopedUser == null) return;
+            if (user == null) return;
 
-            scopedUser.RefreshStatus ??= new UserRefreshStatus { UserId = scopedUser.Id };
-
+            var status = user.RefreshStatus ??= new UserRefreshStatus { UserId = user.Id };
             var now = DateTime.UtcNow;
-            scopedUser.RefreshStatus.LastAttemptUtc = now;
 
-            if (scopedUser.RefreshStatus.NextAttemptUtc.HasValue && scopedUser.RefreshStatus.NextAttemptUtc.Value > now)
+            // A suspended account is only retried once the user has logged in again
+            if (status.SuspendedUtc.HasValue) return;
+
+            status.LastAttemptUtc = now;
+
+            if (status.NextAttemptUtc.HasValue && status.NextAttemptUtc.Value > now)
             {
-                await scopedDb.SaveChangesAsync(c);
+                await db.SaveChangesAsync(c);
                 return;
             }
 
-            var school = _schools.GetById(scopedUser.SchoolId);
-            if (school is null)
-            {
-                _logger.LogError("Unknown school '{SchoolId}' for user {UserId}", scopedUser.SchoolId, userId);
-                return;
-            }
+            var fetch = await FetchPlanningAsync(scope.ServiceProvider, user, c);
 
-            var mauriaClient = scope.ServiceProvider.GetRequiredService<IMauriaClient>();
-            var notifier = scope.ServiceProvider.GetRequiredService<RefreshFailureNotifier>();
-
-            var decryptedPass = await _keyVaultService.DecryptAsync(scopedUser.Password, c);
-
-            GetPlanningResponse? result;
-            try
-            {
-                result = await mauriaClient.GetPlanningAsync(school, scopedUser.Email, decryptedPass, c);
-            }
-            catch (Exception ex)
-            {
-                await MarkFailureAsync(scopedDb, scopedUser, now, $"Exception: {ex.Message}", c);
-                await NotifyIfThresholdReachedAsync(scopedDb, scopedUser, notifier, c);
-                return;
-            }
-
-            if (result is { Success: true, Data: { } rawEvents })
-            {
-                await using var tx = await scopedDb.Database.BeginTransactionAsync(c);
-
-                await scopedDb.CalendarEvents
-                    .Where(e => e.UserId == scopedUser.Id)
-                    .ExecuteDeleteAsync(c);
-
-                var newEvents = rawEvents
-                    .Where(e => !string.IsNullOrWhiteSpace(e.Id))
-                    .GroupBy(e => e.Id.Trim(), StringComparer.OrdinalIgnoreCase)
-                    .Select(g => g.First())
-                    .Select(e => new CalendarEvent
-                    {
-                        Id = e.Id.Trim(),
-                        Title = e.Title.Trim(),
-                        Start = e.Start.ToUniversalTime(),
-                        End = e.End.ToUniversalTime(),
-                        ClassName = e.ClassName,
-                        UserId = scopedUser.Id // utiliser la FK plutôt que l'entité
-                    })
-                    .ToList();
-
-                if (newEvents.Count > 0)
-                {
-                    await scopedDb.CalendarEvents.AddRangeAsync(newEvents, c);
-                }
-
-                scopedUser.LastUpdate = now;
-
-                // success: reset status
-                scopedUser.RefreshStatus.ConsecutiveFailureCount = 0;
-                scopedUser.RefreshStatus.LastSuccessUtc = now;
-                scopedUser.RefreshStatus.LastFailureUtc = null;
-                scopedUser.RefreshStatus.LastFailureReason = null;
-                scopedUser.RefreshStatus.NextAttemptUtc = null;
-                scopedUser.RefreshStatus.FailureEmailSentUtc = null;
-
-                await scopedDb.SaveChangesAsync(c);
-                await tx.CommitAsync(c);
-            }
+            if (fetch.Events is null)
+                await HandleFailureAsync(db, scope.ServiceProvider, user, status, fetch, now, c);
             else
-            {
-                var reason = result == null
-                    ? "Planning response null"
-                    : result.Success == false
-                        ? "Mauria returned Success=false"
-                        : "Planning missing data";
-
-                await MarkFailureAsync(scopedDb, scopedUser, now, reason, c);
-                await NotifyIfThresholdReachedAsync(scopedDb, scopedUser, notifier, c);
-            }
+                await StoreEventsAsync(db, user, status, fetch.Events, now, c);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Erreur lors du rafraîchissement pour l'utilisateur {UserId}", userId);
+            _logger.LogError(ex, "Unexpected error while refreshing the planning of user {UserId}", userId);
         }
         finally
         {
@@ -146,49 +80,131 @@ public class CalendarService
         }
     }
 
-    private static async Task MarkFailureAsync(ApplicationDbContext db, User user, DateTime nowUtc, string reason, CancellationToken c)
+    private sealed record PlanningFetch(List<PlanningEvent>? Events, RefreshFailureKind? FailureKind, string? FailureReason)
     {
-        user.RefreshStatus ??= new UserRefreshStatus { UserId = user.Id };
+        public static PlanningFetch Success(List<PlanningEvent> events) => new(events, null, null);
 
-        user.RefreshStatus.ConsecutiveFailureCount++;
-        user.RefreshStatus.LastFailureUtc = nowUtc;
-        user.RefreshStatus.LastFailureReason = Truncate(reason, 500);
-        user.RefreshStatus.NextAttemptUtc = nowUtc + ComputeBackoff(user.RefreshStatus.ConsecutiveFailureCount);
-
-        await db.SaveChangesAsync(c);
+        public static PlanningFetch Failure(RefreshFailureKind kind, string reason) => new(null, kind, reason);
     }
 
-    private static async Task NotifyIfThresholdReachedAsync(ApplicationDbContext db, User user, RefreshFailureNotifier notifier, CancellationToken c)
+    /// <summary>Calls Mauria and sorts the outcome: events, or a failure of a known kind. Never throws on failures.</summary>
+    private async Task<PlanningFetch> FetchPlanningAsync(IServiceProvider services, User user, CancellationToken c)
     {
-        // à voir si rendre paramétrable ou non...
-        if (user.RefreshStatus?.FailureEmailSentUtc != null)
-            return;
-
-        const int threshold = 3;
-        if (user.RefreshStatus is not { ConsecutiveFailureCount: >= threshold })
-            return;
-
-        await notifier.SendDataFetchErrorAsync(user.Email, user.LastUpdate, c);
-        user.RefreshStatus!.FailureEmailSentUtc = DateTime.UtcNow;
-        await db.SaveChangesAsync(c);
-    }
-
-    private static TimeSpan ComputeBackoff(int consecutiveFailures)
-    {
-        // Idem ci-dessus
-        return consecutiveFailures switch
+        var school = _schools.GetById(user.SchoolId);
+        if (school is null)
         {
-            <= 1 => TimeSpan.FromHours(1),
-            2 => TimeSpan.FromHours(3),
-            3 => TimeSpan.FromHours(6),
-            _ => TimeSpan.FromHours(12)
+            _logger.LogError("Unknown school '{SchoolId}' for user {UserId}", user.SchoolId, user.Id);
+            return PlanningFetch.Failure(RefreshFailureKind.Internal, $"Unknown school '{user.SchoolId}'");
+        }
+
+        string password;
+        try
+        {
+            password = await _keyVaultService.DecryptAsync(user.Password, c);
+        }
+        catch (Exception ex) when (!c.IsCancellationRequested)
+        {
+            _logger.LogError(ex, "Could not decrypt the stored password of user {UserId}", user.Id);
+            return PlanningFetch.Failure(RefreshFailureKind.Internal, $"Password decryption failed: {ex.GetType().Name}");
+        }
+
+        GetPlanningResponse? result;
+        try
+        {
+            result = await services.GetRequiredService<IMauriaClient>().GetPlanningAsync(school, user.Email, password, c);
+        }
+        catch (Exception ex) when (!c.IsCancellationRequested)
+        {
+            return PlanningFetch.Failure(RefreshFailureKind.Technical, $"Exception: {ex.Message}");
+        }
+
+        return result switch
+        {
+            null => PlanningFetch.Failure(RefreshFailureKind.Technical, "Planning response null"),
+            { Success: false } => PlanningFetch.Failure(RefreshFailureKind.Credentials, "Mauria returned Success=false"),
+            { Data: null } => PlanningFetch.Failure(RefreshFailureKind.Technical, "Planning missing data"),
+            _ => PlanningFetch.Success(result.Data)
         };
     }
 
-    private static string Truncate(string value, int max)
-        => value.Length <= max ? value : value[..max];
+    private async Task StoreEventsAsync(ApplicationDbContext db, User user, UserRefreshStatus status,
+        List<PlanningEvent> rawEvents, DateTime now, CancellationToken c)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(c);
 
-    public string GenerateCalendarFeed(IEnumerable<CalendarEvent> planningEvents, School school, FormatOptions? options = null)
+        await db.CalendarEvents
+            .Where(e => e.UserId == user.Id)
+            .ExecuteDeleteAsync(c);
+
+        var newEvents = rawEvents
+            .Where(e => !string.IsNullOrWhiteSpace(e.Id))
+            .GroupBy(e => e.Id.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .Select(e => new CalendarEvent
+            {
+                Id = e.Id.Trim(),
+                Title = e.Title.Trim(),
+                Start = e.Start.ToUniversalTime(),
+                End = e.End.ToUniversalTime(),
+                ClassName = e.ClassName,
+                UserId = user.Id // utiliser la FK plutôt que l'entité
+            })
+            .ToList();
+
+        if (newEvents.Count > 0)
+        {
+            await db.CalendarEvents.AddRangeAsync(newEvents, c);
+        }
+
+        user.LastUpdate = now;
+        RefreshPolicy.RecordSuccess(status, now);
+
+        await db.SaveChangesAsync(c);
+        await tx.CommitAsync(c);
+    }
+
+    private async Task HandleFailureAsync(ApplicationDbContext db, IServiceProvider services, User user,
+        UserRefreshStatus status, PlanningFetch fetch, DateTime now, CancellationToken c)
+    {
+        RefreshPolicy.RecordFailure(status, fetch.FailureKind!.Value, fetch.FailureReason!, now);
+        await db.SaveChangesAsync(c);
+
+        _logger.LogWarning("Planning refresh failed for user {UserId} ({Kind}, {Count} in a row): {Reason}",
+            user.Id, fetch.FailureKind, status.ConsecutiveFailureCount, fetch.FailureReason);
+
+        if (status.SuspendedUtc.HasValue)
+        {
+            _logger.LogWarning("Planning refresh suspended for user {UserId} after {Count} credential failures; it resumes when the user logs in again",
+                user.Id, status.ConsecutiveCredentialFailureCount);
+        }
+
+        if (RefreshPolicy.ShouldNotify(status, now))
+            await TryNotifyAsync(db, services, user, status, c);
+    }
+
+    /// <summary>
+    /// Sends the alert email. A failure here is logged with its own message and the "sent" flag stays empty,
+    /// so the next failed refresh tries again.
+    /// </summary>
+    private async Task TryNotifyAsync(ApplicationDbContext db, IServiceProvider services, User user,
+        UserRefreshStatus status, CancellationToken c)
+    {
+        try
+        {
+            var notifier = services.GetRequiredService<RefreshFailureNotifier>();
+            await notifier.SendDataFetchErrorAsync(user.Email, user.LastUpdate, c);
+
+            status.FailureEmailSentUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(c);
+        }
+        catch (Exception ex) when (!c.IsCancellationRequested)
+        {
+            _logger.LogError(ex, "Failed to send the refresh failure email for user {UserId}; it will be retried after the next failed refresh", user.Id);
+        }
+    }
+
+    public string GenerateCalendarFeed(IEnumerable<CalendarEvent> planningEvents, School school, FormatOptions? options = null,
+        FeedAlert? alert = null)
     {
         options ??= FormatOptions.Default;
         var formatter = _formatters.For(school);
@@ -200,6 +216,9 @@ public class CalendarService
             if (!formatter.IsVisible(evt, options)) continue;
             calendar.Events.Add(formatter.Format(evt, options));
         }
+
+        if (alert is not null)
+            calendar.Events.Add(FeedAlertEvent.Create(alert, DateTime.UtcNow));
 
         return new CalendarSerializer().SerializeToString(calendar);
     }
