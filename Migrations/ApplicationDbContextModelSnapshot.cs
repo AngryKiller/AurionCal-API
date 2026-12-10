@@ -94,6 +94,11 @@ namespace AurionCal.Api.Migrations
                     b.Property<Guid>("UserId")
                         .HasColumnType("uuid");
 
+                    b.Property<int>("ConsecutiveCredentialFailureCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.Property<int>("ConsecutiveFailureCount")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
@@ -116,6 +121,9 @@ namespace AurionCal.Api.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<DateTime?>("NextAttemptUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("SuspendedUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("UserId");

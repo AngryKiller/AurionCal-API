@@ -66,6 +66,7 @@ public class CheckLoginInfoEndpoint(
             var email = EmailNormalizer.Normalize(r.Email);
 
             var user = await db.Users
+                .Include(u => u.RefreshStatus)
                 .FirstOrDefaultAsync(u => u.Email == email, c);
 
             if (user is null)
@@ -91,6 +92,16 @@ public class CheckLoginInfoEndpoint(
                 return;
             }
 
+            // The credentials are valid again: a refresh suspended for too many failures starts over
+            var refreshNeeded = false;
+            if (user.RefreshStatus is { SuspendedUtc: not null })
+            {
+                RefreshPolicy.Reactivate(user.RefreshStatus);
+                await db.SaveChangesAsync(c);
+                refreshNeeded = true;
+                logger.LogInformation("Planning refresh resumed for user {UserId}. TraceId={TraceId}", user.Id, HttpContext.TraceIdentifier);
+            }
+
             try
             {
                 var currentDecryptedPassword = await encryptionService.DecryptAsync(user.Password, c);
@@ -99,15 +110,20 @@ public class CheckLoginInfoEndpoint(
                     user.Password = await encryptionService.EncryptAsync(r.Password, c);
                     await db.SaveChangesAsync(c);
                     logger.LogInformation("Mot de passe mis à jour localement pour {Email}. TraceId={TraceId}", r.Email, HttpContext.TraceIdentifier);
-                    _ = Task.Run(async () =>
-                    {
-                        await calendarService.RefreshCalendarEventsAsync(user.Id, CancellationToken.None);
-                    }, CancellationToken.None);
+                    refreshNeeded = true;
                 }
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Erreur lors de la vérification/mise à jour du mot de passe local pour {Email}. TraceId={TraceId}", r.Email, HttpContext.TraceIdentifier);
+            }
+
+            if (refreshNeeded)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await calendarService.RefreshCalendarEventsAsync(user.Id, CancellationToken.None);
+                }, CancellationToken.None);
             }
 
             string jwtToken;

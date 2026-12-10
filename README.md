@@ -58,6 +58,46 @@ When a planning refresh is triggered for a user:
 7. It inserts the new list of events in the database.
 8. It updates the user’s `LastUpdate` timestamp.
 
+### Refresh failures and alert email
+
+Every refresh failure is recorded in `UserRefreshStatuses` with its kind, and the next attempt is delayed (1 h, 3 h, 6 h, then 12 h):
+
+| Kind | Meaning | Counts towards the alert |
+|---|---|---|
+| `Credentials` | Mauria answered `Success=false` (password changed or reset) | yes |
+| `Technical` | Mauria or Aurion unreachable, HTTP 5xx, unusable answer | no |
+| `Internal` | Unknown school, stored password that cannot be decrypted | no |
+
+- **Alert email:** sent once per outage after 3 credential failures in a row, and only if the last successful refresh is more than 24 hours old, so that an outage on Aurion's side does not tell every user that their password is wrong. If the email cannot be sent, the failure is logged (`Failed to send the refresh failure email ...`) and the next failed refresh tries again.
+- **Alert in the calendar:** while the credentials are invalid (same conditions as the email, but independent of whether the email was delivered), the feed contains an all-day event "⚠ AurionCal : mise à jour impossible" on the current day. When the password has changed the user cannot even open the application until they log in with the new one, and an email can end up in the junk folder, so the calendar is the one place they are sure to look. The event explains that logging in to AurionCal with the new password updates it automatically, and it disappears as soon as a refresh succeeds again.
+- **Suspension:** an account is no longer refreshed, so that we stop sending invalid credentials to Aurion, only when **all** of these hold: 30 credential failures in a row, an alert email has been sent, and 14 days have passed since it. The email always goes first: an account is never suspended before the user has been warned, however long it has been failing (if the email cannot be sent, the account keeps being retried, each failed send is logged, and the alert stays in the calendar feed). A successful login (`POST /api/check-aurion-auth`) lifts the suspension.
+- The rules are in `Services/RefreshPolicy.cs`.
+
+The mail is sent as `multipart/alternative` (HTML and plain text), with a `Message-Id` on the sender's domain and an `Auto-Submitted` header. Dates are shown in Paris time.
+
+### Startup checks
+
+The API refuses to start, with a message that names the settings but never their values, when:
+
+- `Jwt:SigningKey` or `Encryption:Key` is missing, empty or shorter than 32 characters. This is what happens when `docker compose` is run without Doppler, which passes empty values. Without this check the API would start anyway, with an empty signing key and an encryption key derived from an empty string.
+- the database connection string, or the URL of the Mauria service (`ApiSettings:BaseUrl`), is missing.
+- In production only: `ApiSettings:Cors` is missing, a key is the one published in the development settings of the repository, or the signing key and the encryption key are the same secret.
+
+When Azure Key Vault is configured (`KeyVault:KeyVaultUrl`), the local encryption key is not required but the Key Vault settings are checked. The SMTP settings only produce warnings (see below), as a mail problem must not stop the API.
+
+### SMTP configuration
+
+| Variable (Docker Compose) | Setting |
+|---|---|
+| `SMTP_HOST`, `SMTP_PORT` | `EmailSender:SmtpHost`, `EmailSender:SmtpPort` |
+| `SMTP_SECURE_SOCKET_OPTIONS` | `EmailSender:SocketOptions` (MailKit `SecureSocketOptions`, `1` = Auto). The older name `SecureSocketOptions` is ignored by the library |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | `EmailSender:SmtpCredential` |
+| `SMTP_SENDER_NAME`, `SMTP_SENDER_EMAIL` | `EmailSender:Sender` |
+| `SMTP_PROTOCOL_LOG` | `EmailSender:ProtocolLog`: `console` logs the SMTP conversation (secrets masked) to diagnose delivery problems |
+| `APP_URL` | `ApiSettings:AppUrl`, the link in the alert email (falls back on `ApiSettings:Cors`) |
+
+At startup the API logs a `Mail configuration:` warning for each setting that would break the alert email (missing host or sender, ignored option name, no application URL...).
+
 ### 3. Calendar feed (ICS)
 
 - Each user has a unique `CalendarToken` (GUID).

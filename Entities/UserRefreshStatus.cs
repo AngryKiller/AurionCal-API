@@ -13,6 +13,18 @@ public class UserRefreshStatus
     /// </summary>
     public int ConsecutiveFailureCount { get; set; }
 
+    /// <summary>
+    /// Consecutive failures caused by invalid credentials only. This is what triggers the alert email and,
+    /// eventually, the suspension of the refresh.
+    /// </summary>
+    public int ConsecutiveCredentialFailureCount { get; set; }
+
+    /// <summary>
+    /// When set, the planning is no longer refreshed (the credentials have been invalid for too long).
+    /// It resumes when the user logs in again.
+    /// </summary>
+    public DateTime? SuspendedUtc { get; set; }
+
     public DateTime? LastAttemptUtc { get; set; }
     public DateTime? LastSuccessUtc { get; set; }
     public DateTime? LastFailureUtc { get; set; }
@@ -38,6 +50,9 @@ public class UserRefreshStatus
         builder.HasKey(x => x.UserId);
 
         builder.Property(x => x.ConsecutiveFailureCount)
+            .HasDefaultValue(0);
+
+        builder.Property(x => x.ConsecutiveCredentialFailureCount)
             .HasDefaultValue(0);
 
         builder.Property(x => x.LastFailureReason)
